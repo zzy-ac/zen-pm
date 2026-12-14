@@ -1,9 +1,8 @@
 name: Sync & Build ZenPM (mirror source)
 
-# 每次运行做三件事：
 # 1) 拉取上游 xZenLabs/zen-pm 的最新稳定 tag，覆盖本仓库源码（保留 .github）
-# 2) 把默认源常量改成 https://zenpm.666551.xyz
-# 3) 编译全平台载荷并发布成 GitHub Release（Kindle / KOReader 各平台）
+# 2) 打两个补丁：默认源 → 自建镜像；GitHubRepository 认识反代前缀
+# 3) 用上游 build.sh 编译全平台载荷并发布 GitHub Release
 
 on:
   schedule:
@@ -22,6 +21,7 @@ concurrency:
 env:
   UPSTREAM: https://github.com/xZenLabs/zen-pm
   MIRROR_REPO: https://zenpm.666551.xyz
+  PROXY_PREFIX: https://r.m-l.cc/
 
 jobs:
   sync-build:
@@ -51,7 +51,6 @@ jobs:
           SRC="${RUNNER_TEMP}/zenpm-upstream"
           rm -rf "$SRC"
           git clone --depth 1 --branch "$TAG" "$UPSTREAM" "$SRC"
-          # --delete 会清理上游已删除的文件；.github 排除，保住本 workflow
           rsync -a --delete \
             --exclude='.git' \
             --exclude='.github' \
@@ -59,16 +58,56 @@ jobs:
             "$SRC"/ ./
           rm -rf "$SRC"
 
-      - name: Patch default repository URL
+      - name: Patch default source and proxy-aware GitHub parsing
         run: |
           set -eu
-          sed -i -E "s|^var DefaultZenLabsRepoURL = \"[^\"]*\"$|var DefaultZenLabsRepoURL = \"${MIRROR_REPO}\"|" \
-            internal/state/state.go
-          grep -q "var DefaultZenLabsRepoURL = \"${MIRROR_REPO}\"" internal/state/state.go || {
-            echo "::error::上游改动了 DefaultZenLabsRepoURL 的声明，请更新本 workflow 的 sed 规则"
-            exit 1
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          MIRROR = "https://zenpm.666551.xyz"
+
+          # 1) 默认源指向自建镜像
+          p = pathlib.Path("internal/state/state.go")
+          src = p.read_text()
+          new, n = re.subn(r'^var DefaultZenLabsRepoURL = "[^"]*"$',
+                           f'var DefaultZenLabsRepoURL = "{MIRROR}"', src, flags=re.M)
+          if n != 1:
+              sys.exit("state.go: DefaultZenLabsRepoURL declaration changed")
+          p.write_text(new)
+
+          # 2) 让 source 里的反代前缀不影响 owner/repo 解析
+          p = pathlib.Path("internal/releases/github.go")
+          src = p.read_text()
+          anchor = "\tu, err := url.Parse(strings.TrimSpace(source))"
+          if src.count(anchor) != 1:
+              sys.exit("github.go: GitHubRepository parse line changed")
+          src = src.replace(anchor, "\tu, err := url.Parse(unwrapMirrorSource(source))", 1)
+          helper = '''
+          // unwrapMirrorSource strips a reverse-proxy prefix such as
+          // https://r.m-l.cc/https://github.com/owner/repo back to the original URL.
+          func unwrapMirrorSource(source string) string {
+          \ts := strings.TrimSpace(source)
+          \tfor i := 0; i < 4; i++ {
+          \t\tu, err := url.Parse(s)
+          \t\tif err != nil || u.Hostname() != "r.m-l.cc" {
+          \t\t\treturn s
+          \t\t}
+          \t\tinner := strings.TrimPrefix(u.Path, "/")
+          \t\tif !strings.HasPrefix(inner, "http://") && !strings.HasPrefix(inner, "https://") {
+          \t\t\treturn s
+          \t\t}
+          \t\ts = inner
+          \t}
+          \treturn s
           }
-          grep -rn "DefaultZenLabsRepoURL" internal/state/state.go
+          '''
+          if "func unwrapMirrorSource" in src:
+              sys.exit("github.go already patched")
+          p.write_text(src.rstrip() + "\n" + helper)
+          print("patched state.go + github.go")
+          PY
+          grep -n 'DefaultZenLabsRepoURL = "' internal/state/state.go | head -1
+          grep -n 'unwrapMirrorSource' internal/releases/github.go | head -3
 
       - name: Commit sync result
         id: commit
@@ -134,11 +173,11 @@ jobs:
           VERSION=$(sed -n '1{s/^[[:space:]]*//;s/[[:space:]]*$//;p;}' VERSION)
           TAG="v${VERSION}-mirror"
           cat > notes.md <<EOF
-          ZenPM ${VERSION}（默认源指向 ${MIRROR_REPO}）
+          ZenPM ${VERSION}（默认源指向 ${MIRROR_REPO}，下载链接走 ${PROXY_PREFIX} 反代）
 
-          安装方法：解压后按官方说明覆盖，Kindle 独立版解压到 /mnt/us，KOReader 插件放到 plugins/ 目录。
+          安装：Kindle 独立版解压到 /mnt/us；KOReader 插件放到 plugins/ 目录后重启。
 
-          注意：本构建把默认源改成了自建镜像，应用内自动更新会下载官方版本并覆盖，更新后需重新安装本构建。
+          注意：应用内自动更新会下载官方版本并覆盖，更新后需重新安装本构建。
           EOF
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber

@@ -42,7 +42,7 @@ type ReadmeDocument struct {
 }
 
 func GitHubRepository(source string) (string, bool) {
-	u, err := url.Parse(strings.TrimSpace(source))
+	u, err := url.Parse(unwrapMirrorSource(source))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || !strings.EqualFold(u.Hostname(), "github.com") {
 		return "", false
 	}
@@ -429,4 +429,22 @@ func versionNumbers(value string) []int {
 		}
 	}
 	return out
+}
+
+// unwrapMirrorSource strips a reverse-proxy prefix such as
+// https://r.m-l.cc/https://github.com/owner/repo back to the original URL.
+func unwrapMirrorSource(source string) string {
+	s := strings.TrimSpace(source)
+	for i := 0; i < 4; i++ {
+		u, err := url.Parse(s)
+		if err != nil || u.Hostname() != "r.m-l.cc" {
+			return s
+		}
+		inner := strings.TrimPrefix(u.Path, "/")
+		if !strings.HasPrefix(inner, "http://") && !strings.HasPrefix(inner, "https://") {
+			return s
+		}
+		s = inner
+	}
+	return s
 }

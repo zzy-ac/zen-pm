@@ -109,6 +109,27 @@ jobs:
           grep -n 'DefaultZenLabsRepoURL = "' internal/state/state.go | head -1
           grep -n 'unwrapMirrorSource' internal/releases/github.go | head -3
 
+      - name: Prepend mirror notice to README
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import pathlib, sys
+
+          NOTICE = ("Change the default source to the self-maintained reverse-proxy "
+                    "acceleration source — [https://zenpm.666551.xyz](https://zenpm.666551.xyz)")
+
+          p = pathlib.Path("README.md")
+          if not p.is_file():
+              sys.exit("README.md not found in repository root")
+          src = p.read_text(encoding="utf-8")
+          if not src.startswith(NOTICE):
+              p.write_text(NOTICE + "\n\n" + src, encoding="utf-8")
+              print("README notice prepended")
+          else:
+              print("README notice already present")
+          print("first line:", p.read_text(encoding="utf-8").splitlines()[0])
+          PY
+
       - name: Commit sync result
         id: commit
         run: |

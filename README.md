@@ -1,3 +1,5 @@
+Change the default source to the self-maintained reverse-proxy acceleration source — [https://zenpm.666551.xyz](https://zenpm.666551.xyz)
+
 # ZenPM
 
 **A package manager for jailbroken Kindles and KOReader.** Browse trusted

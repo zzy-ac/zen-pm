@@ -1,0 +1,145 @@
+name: Sync & Build ZenPM (mirror source)
+
+# 每次运行做三件事：
+# 1) 拉取上游 xZenLabs/zen-pm 的最新稳定 tag，覆盖本仓库源码（保留 .github）
+# 2) 把默认源常量改成 https://zenpm.666551.xyz
+# 3) 编译全平台载荷并发布成 GitHub Release（Kindle / KOReader 各平台）
+
+on:
+  schedule:
+    - cron: "0 18 * * *"        # 每天 UTC 18:00（北京时间 02:00）
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zenpm-mirror
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://github.com/xZenLabs/zen-pm
+  MIRROR_REPO: https://zenpm.666551.xyz
+
+jobs:
+  sync-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    # 机器人自己提交的同步 commit 不再触发一轮新构建
+    if: ${{ github.event_name != 'push' || github.actor != 'github-actions[bot]' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve upstream tag and sync source
+        id: sync
+        run: |
+          set -eu
+          TAG=$(git ls-remote --tags --refs "$UPSTREAM" 'v*' \
+            | awk -F/ '{print $NF}' | grep -Ev -- '-beta|-alpha|-rc' | sort -V | tail -1)
+          test -n "$TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Upstream tag: $TAG"
+
+          git clone --depth 1 --branch "$TAG" "$UPSTREAM" upstream
+          # --delete 会清理上游已删除的文件；.github 排除，保住本 workflow
+          rsync -a --delete \
+            --exclude='.git' \
+            --exclude='.github' \
+            --exclude='.gitignore' \
+            upstream/ ./
+          rm -rf upstream
+
+      - name: Patch default repository URL
+        run: |
+          set -eu
+          sed -i -E "s|^var DefaultZenLabsRepoURL = \"[^\"]*\"$|var DefaultZenLabsRepoURL = \"${MIRROR_REPO}\"|" \
+            internal/state/state.go
+          grep -q "var DefaultZenLabsRepoURL = \"${MIRROR_REPO}\"" internal/state/state.go || {
+            echo "::error::上游改动了 DefaultZenLabsRepoURL 的声明，请更新本 workflow 的 sed 规则"
+            exit 1
+          }
+          grep -rn "DefaultZenLabsRepoURL" internal/state/state.go
+
+      - name: Commit sync result
+        id: commit
+        run: |
+          set -eu
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "No upstream change, skip build."
+          else
+            git commit -m "sync: upstream ${{ steps.sync.outputs.tag }}"
+            git push
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Go
+        if: ${{ steps.commit.outputs.changed == 'true' || github.event_name == 'workflow_dispatch' }}
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.12'
+          cache: true
+
+      - name: Cache legacy ARM toolchain
+        if: ${{ steps.commit.outputs.changed == 'true' || github.event_name == 'workflow_dispatch' }}
+        uses: actions/cache@v4
+        with:
+          path: .toolchains
+          key: legacy-go-${{ runner.os }}-${{ hashFiles('toolchains/legacy/**') }}
+
+      - name: Install build dependencies
+        if: ${{ steps.commit.outputs.changed == 'true' || github.event_name == 'workflow_dispatch' }}
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zip rsync patch llvm
+          # build.sh 需要 lipo 合成 macOS 通用二进制；Linux 上用 llvm-lipo 代替
+          LIPO=$(command -v llvm-lipo || command -v llvm-lipo-18 || ls /usr/lib/llvm-*/bin/llvm-lipo 2>/dev/null | head -1)
+          test -n "$LIPO" || { echo "::error::找不到 llvm-lipo，请把 runs-on 改成 macos-latest"; exit 1; }
+          sudo ln -sf "$LIPO" /usr/local/bin/lipo
+          lipo --version || true
+
+      - name: Verify legacy toolchain metadata
+        if: ${{ steps.commit.outputs.changed == 'true' || github.event_name == 'workflow_dispatch' }}
+        run: sh scripts/verify-legacy-toolchain.sh
+
+      - name: Build release assets
+        if: ${{ steps.commit.outputs.changed == 'true' || github.event_name == 'workflow_dispatch' }}
+        env:
+          ZENPM_TOOLCHAIN_CACHE: ${{ github.workspace }}/.toolchains/cache
+        run: |
+          set -eu
+          sh build.sh
+          ls -lh dist
+
+      - name: Publish release
+        if: ${{ steps.commit.outputs.changed == 'true' || github.event_name == 'workflow_dispatch' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          VERSION=$(sed -n '1{s/^[[:space:]]*//;s/[[:space:]]*$//;p;}' VERSION)
+          TAG="v${VERSION}-mirror"
+          cat > notes.md <<EOF
+          ZenPM ${VERSION}（默认源指向 ${MIRROR_REPO}）
+
+          安装方法：解压后按官方说明覆盖，Kindle 独立版解压到 /mnt/us，KOReader 插件放到 plugins/ 目录。
+
+          注意：本构建把默认源改成了自建镜像，应用内自动更新会下载官方版本并覆盖，更新后需重新安装本构建。
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "ZenPM ${VERSION} (mirror)" \
+              --notes-file notes.md
+          fi

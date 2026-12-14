@@ -46,14 +46,18 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "Upstream tag: $TAG"
 
-          git clone --depth 1 --branch "$TAG" "$UPSTREAM" upstream
+          # 必须克隆到仓库目录之外：放在仓库根会把自己算进 --delete 范围，
+          # rsync 会在同步过程中把源目录一起删掉（exit code 24）
+          SRC="${RUNNER_TEMP}/zenpm-upstream"
+          rm -rf "$SRC"
+          git clone --depth 1 --branch "$TAG" "$UPSTREAM" "$SRC"
           # --delete 会清理上游已删除的文件；.github 排除，保住本 workflow
           rsync -a --delete \
             --exclude='.git' \
             --exclude='.github' \
             --exclude='.gitignore' \
-            upstream/ ./
-          rm -rf upstream
+            "$SRC"/ ./
+          rm -rf "$SRC"
 
       - name: Patch default repository URL
         run: |

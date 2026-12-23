@@ -160,6 +160,93 @@ jobs:
           grep -n 'DefaultZenLabsRepoURL = "' internal/state/state.go | head -1
           grep -n 'unwrapMirrorSource' internal/releases/github.go | head -3
 
+      # Kindle 独立版的自更新脚本写死了 xZenLabs/zen-pm + api.github.com，
+      # 完全绕开镜像，国内网络下点"更新"必然失败；这里把它改成走本仓库 + 反代
+      - name: Patch Kindle self-updater to use the mirror
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          p = pathlib.Path("installers/kindle/update.sh")
+          src = p.read_text(encoding="utf-8")
+
+          if "ZEN_MIRROR=" in src:
+              print("update.sh 已含反代补丁，跳过")
+              raise SystemExit(0)
+
+          orig = src
+          warn = []
+
+          # 1) 自更新目标改成本仓库：否则会拉官方包，把默认源补丁覆盖回去
+          if 'REPO="xZenLabs/zen-pm"' in src:
+              src = src.replace('REPO="xZenLabs/zen-pm"', 'REPO="zzy-ac/zen-pm"', 1)
+          elif 'REPO="zzy-ac/zen-pm"' not in src:
+              warn.append("没找到 REPO=\"xZenLabs/zen-pm\"，上游可能改过结构，自更新仍指向官方仓库")
+
+          helper = '''
+          # --- zen-mirror: GitHub 请求优先走反代，失败再直连 ---
+          ZEN_MIRROR="https://r.m-l.cc/"
+          zen_api() {
+              _zout="$1"; _zurl="$2"
+              curl -fSL -o "$_zout" "$_zurl" || curl -fSL -o "$_zout" "${_zurl#${ZEN_MIRROR}}"
+          }
+          '''
+
+          if "set -eu" in src:
+              src = src.replace("set -eu", "set -eu\n" + helper, 1)
+          else:
+              warn.append("没找到 set -eu，未插入反代helper")
+
+          # 2) api.github.com 全部套反代前缀
+          src, n1 = re.subn(r'(API_URL=")https://api\.github\.com/', r'\1${ZEN_MIRROR}https://api.github.com/', src)
+          src, n2 = re.subn(r'(")https://api\.github\.com/repos/\$REPO/releases/latest(")',
+                            r'\1${ZEN_MIRROR}https://api.github.com/repos/$REPO/releases/latest\2', src)
+          # 调用点换成带回退的实现
+          src, n3 = re.subn(r'curl -fSL -o "\$api_json" ', 'zen_api "$api_json" ', src)
+          if n1 + n2 == 0:
+              warn.append("没找到 api.github.com 的 URL，自更新接口未经反代")
+          if n3 == 0:
+              warn.append("没找到 curl ... $api_json 调用点，接口请求未经反代")
+
+          # 3) 下载地址套反代前缀，并给下载加直连回退 + 失败弹窗
+          src, n4 = re.subn(r'^(download_url=.*)$', r'\1\ndownload_url="${ZEN_MIRROR}${download_url}"', src, flags=re.M)
+          if n4 != 1:
+              warn.append("download_url 赋值点命中 %d 处（预期 1），下载地址可能未经反代" % n4)
+
+          old_dl = 'curl -fSL -o "$archive" "$download_url"'
+          new_dl = '''if ! curl -fSL -o "$archive" "$download_url"; then
+              echo "[ZenPM] mirror download failed, retry direct" >&2
+              if ! curl -fSL -o "$archive" "${download_url#${ZEN_MIRROR}}"; then
+                  alert "Update Failed!" "Could not download $zip_asset from GitHub or the mirror."
+                  exit 1
+              fi
+          fi'''
+          if old_dl in src:
+              src = src.replace(old_dl, new_dl, 1)
+          else:
+              warn.append("没找到载荷下载的 curl 行，下载未经反代")
+
+          if src == orig:
+              for w in warn:
+                  print("::warning::" + w)
+              print("补丁未生效，保持上游原样")
+              raise SystemExit(0)
+
+          p.write_text(src, encoding="utf-8")
+
+          import subprocess
+          rc = subprocess.run(["sh", "-n", str(p)], capture_output=True, text=True)
+          if rc.returncode != 0:
+              p.write_text(orig, encoding="utf-8")
+              print("::error::打完补丁的 update.sh 语法检查失败，已回滚：\n" + rc.stderr)
+              raise SystemExit(1)
+
+          for w in warn:
+              print("::warning::" + w)
+          print("patched installers/kindle/update.sh")
+          PY
+
       - name: Prepend mirror notice to README
         run: |
           set -eu
@@ -277,6 +364,27 @@ jobs:
           gh release view "$TAG" --json tagName,assets \
             --jq '.tagName + " -> " + ([.assets[].name] | join(", "))' \
             || echo "::warning::读取 $TAG 的资产列表失败，请到 Releases 页面人工确认"
+
+      # 索引里的 size/digest 是在 zen-pm-source 仓库里按实际资产重算的，
+      # 那边只在「上游有变化」时才自动跑；这里发完 release 主动踢一脚，
+      # 否则新版本的元数据要等上游下次提交才会刷新
+      - name: Trigger mirror index refresh
+        if: ${{ steps.commit.outputs.changed == 'true' || github.event_name == 'workflow_dispatch' || steps.ver.outputs.exists == 'false' }}
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          set -eu
+          if [ -z "${SYNC_TOKEN:-}" ]; then
+            echo "::warning::仓库里没有 SYNC_TOKEN，跳过自动刷新索引；请手动跑一次 zzy-ac/zen-pm-source 的 sync-upstream.yml"
+            exit 0
+          fi
+          curl -fsS -X POST \
+            -H "Authorization: Bearer ${SYNC_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/zzy-ac/zen-pm-source/actions/workflows/sync-upstream.yml/dispatches" \
+            -d '{"ref":"main"}'
+          echo "已触发 zzy-ac/zen-pm-source 的 sync-upstream.yml，索引元数据会随之刷新"
 
       - name: Summary
         if: always()

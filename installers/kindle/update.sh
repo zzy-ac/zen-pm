@@ -2,11 +2,19 @@
 # ZenPM self-update. This runs outside the daemon that it replaces.
 set -eu
 
+# --- zen-mirror: GitHub 请求优先走反代，失败再直连 ---
+ZEN_MIRROR="https://r.m-l.cc/"
+zen_api() {
+    _zout="$1"; _zurl="$2"
+    curl -fSL -o "$_zout" "$_zurl" || curl -fSL -o "$_zout" "${_zurl#${ZEN_MIRROR}}"
+}
+
+
 TMPDIR="/mnt/us/ZPM-Update-Temp"
 PAYLOAD_DIR="/mnt/us/ZenPM"
 VERSION_FILE="$PAYLOAD_DIR/VERSION"
-REPO="xZenLabs/zen-pm"
-API_URL="https://api.github.com/repos/$REPO/releases?per_page=30"
+REPO="zzy-ac/zen-pm"
+API_URL="${ZEN_MIRROR}https://api.github.com/repos/$REPO/releases?per_page=30"
 
 allow_beta=false
 if [ "${1:-}" = "--beta" ]; then
@@ -72,9 +80,9 @@ rm -rf "$TMPDIR"
 mkdir -p "$TMPDIR"
 api_json="$TMPDIR/release.json"
 if [ "$allow_beta" = true ]; then
-    curl -fSL -o "$api_json" "$API_URL"
+    zen_api "$api_json" "$API_URL"
 else
-    curl -fSL -o "$api_json" "https://api.github.com/repos/$REPO/releases/latest"
+    zen_api "$api_json" "${ZEN_MIRROR}https://api.github.com/repos/$REPO/releases/latest"
 fi
 
 latest_tag=""
@@ -106,6 +114,7 @@ fi
 
 asset_block=$(grep -A 50 '"name"[[:space:]]*:[[:space:]]*"'"$zip_asset"'"' "$api_json")
 download_url=$(printf '%s\n' "$asset_block" | grep '"browser_download_url"' | head -1 | sed 's/.*"\(https:[^"]*\)".*/\1/')
+download_url="${ZEN_MIRROR}${download_url}"
 expected_size=$(printf '%s\n' "$asset_block" | grep '"size"' | head -1 | sed 's/[^0-9]//g')
 expected_sha=$(printf '%s\n' "$asset_block" | sed -n '/"sha256"/{s/.*"sha256"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p;q;}')
 if [ -z "$download_url" ]; then
@@ -115,7 +124,13 @@ fi
 
 alert "Updating ZenPM..." "Downloading v$latest_version..."
 archive="$TMPDIR/$zip_asset"
-curl -fSL -o "$archive" "$download_url"
+if ! curl -fSL -o "$archive" "$download_url"; then
+    echo "[ZenPM] mirror download failed, retry direct" >&2
+    if ! curl -fSL -o "$archive" "${download_url#${ZEN_MIRROR}}"; then
+        alert "Update Failed!" "Could not download $zip_asset from GitHub or the mirror."
+        exit 1
+    fi
+fi
 actual_size=$(wc -c < "$archive")
 if [ "$actual_size" -eq 0 ] || { [ -n "$expected_size" ] && [ "$actual_size" -ne "$expected_size" ]; }; then
     alert "Update Failed!" "Downloaded file failed its size check."

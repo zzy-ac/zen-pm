@@ -3,13 +3,24 @@ name: Sync & Build ZenPM (mirror source)
 # 1) 拉取上游 xZenLabs/zen-pm 的最新稳定 tag，覆盖本仓库源码（保留 .github）
 # 2) 打两个补丁：默认源 → 自建镜像；GitHubRepository 认识反代前缀
 # 3) 用上游 build.sh 编译全平台载荷并发布 GitHub Release
+#
+# 版本号规则（本次修复的重点）：
+#   - 版本以「解析出来的上游 tag」为唯一权威（v1.8.0 → 1.8.0），不再让 Publish
+#     自己再读一遍工作区的 VERSION 文件；两者不一致会直接失败（可临时改
+#     ALLOW_VERSION_MISMATCH=true 降级为警告），避免出现「同步到 1.8.0 却发布 1.7.5」。
+#   - 发布 tag = v<版本><RELEASE_TAG_SUFFIX>，默认留空 → v1.8.0，与镜像索引
+#     versions.json 里的 releases/download/v1.8.0/... 完全对齐。
+#   - 是否构建/发布不再只看 git diff：只要「该版本的 release 还不存在」就会补发，
+#     所以源码已经同步好、上一次构建却挂掉/被跳过的场景会自动补上。
 
 on:
   schedule:
     - cron: "0 18 * * *"        # 每天 UTC 18:00（北京时间 02:00）
   workflow_dispatch:
   push:
-    branches: [main]
+    # 只有本工作流文件本身变化才触发，避免改个 README 也跑一轮最长 3 小时的构建
+    paths:
+      - '.github/workflows/sync-zenpm-mirror.yml'
 
 permissions:
   contents: write
@@ -22,6 +33,11 @@ env:
   UPSTREAM: https://github.com/xZenLabs/zen-pm
   MIRROR_REPO: https://zenpm.666551.xyz
   PROXY_PREFIX: https://r.m-l.cc/
+  # 发布 tag 的后缀。留空 = v1.8.0（推荐，和镜像索引里的下载地址一致）
+  # 想恢复旧命名就改成 "-mirror"
+  RELEASE_TAG_SUFFIX: ""
+  # VERSION 文件与上游 tag 不一致时：false = 直接失败；true = 报警告并按 tag 发布
+  ALLOW_VERSION_MISMATCH: "false"
 
 jobs:
   sync-build:
@@ -57,6 +73,41 @@ jobs:
             --exclude='.gitignore' \
             "$SRC"/ ./
           rm -rf "$SRC"
+
+      # 版本号的唯一权威是上面的 tag；这里交叉校验 VERSION 文件并算好发布 tag，
+      # 同时查一次远端是否已经有这个 release（决定后面要不要补构建、要不要补发布）
+      - name: Resolve version and check existing release
+        id: ver
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_TAG: ${{ steps.sync.outputs.tag }}
+        run: |
+          set -eu
+          FILE_VERSION=$(sed -n '1{s/^[[:space:]]*//;s/[[:space:]]*$//;p;}' VERSION)
+          TAG_VERSION="${UPSTREAM_TAG#v}"
+          echo "VERSION 文件: $FILE_VERSION / 上游 tag: $UPSTREAM_TAG"
+
+          if [ "$FILE_VERSION" != "$TAG_VERSION" ]; then
+            if [ "${ALLOW_VERSION_MISMATCH:-false}" = "true" ]; then
+              echo "::warning::VERSION=$FILE_VERSION 与上游 tag $UPSTREAM_TAG 不一致，按 tag 发布"
+            else
+              echo "::error::VERSION=$FILE_VERSION 与上游 tag $UPSTREAM_TAG 不一致，已中止（同步/构建有异常）"
+              exit 1
+            fi
+          fi
+
+          VERSION="$TAG_VERSION"
+          RELEASE_TAG="v${VERSION}${RELEASE_TAG_SUFFIX}"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            EXISTS=true
+          else
+            EXISTS=false
+          fi
+
+          echo "version=$VERSION"        >> "$GITHUB_OUTPUT"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "exists=$EXISTS"           >> "$GITHUB_OUTPUT"
+          echo "版本: $VERSION，发布 tag: $RELEASE_TAG，已存在: $EXISTS"
 
       - name: Patch default source and proxy-aware GitHub parsing
         run: |
@@ -139,29 +190,30 @@ jobs:
           git add -A
           if git diff --cached --quiet; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "No upstream change, skip build."
+            echo "No upstream change."
           else
             git commit -m "sync: upstream ${{ steps.sync.outputs.tag }}"
             git push
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # 构建条件：源码有变化 / 手动触发 / 这个版本的 release 还不存在（补发）
       - name: Set up Go
-        if: ${{ steps.commit.outputs.changed == 'true' || github.event_name == 'workflow_dispatch' }}
+        if: ${{ steps.commit.outputs.changed == 'true' || github.event_name == 'workflow_dispatch' || steps.ver.outputs.exists == 'false' }}
         uses: actions/setup-go@v5
         with:
           go-version: '1.26.12'
           cache: true
 
       - name: Cache legacy ARM toolchain
-        if: ${{ steps.commit.outputs.changed == 'true' || github.event_name == 'workflow_dispatch' }}
+        if: ${{ steps.commit.outputs.changed == 'true' || github.event_name == 'workflow_dispatch' || steps.ver.outputs.exists == 'false' }}
         uses: actions/cache@v4
         with:
           path: .toolchains
           key: legacy-go-${{ runner.os }}-${{ hashFiles('toolchains/legacy/**') }}
 
       - name: Install build dependencies
-        if: ${{ steps.commit.outputs.changed == 'true' || github.event_name == 'workflow_dispatch' }}
+        if: ${{ steps.commit.outputs.changed == 'true' || github.event_name == 'workflow_dispatch' || steps.ver.outputs.exists == 'false' }}
         run: |
           set -eu
           sudo apt-get update
@@ -173,26 +225,35 @@ jobs:
           lipo --version || true
 
       - name: Verify legacy toolchain metadata
-        if: ${{ steps.commit.outputs.changed == 'true' || github.event_name == 'workflow_dispatch' }}
+        if: ${{ steps.commit.outputs.changed == 'true' || github.event_name == 'workflow_dispatch' || steps.ver.outputs.exists == 'false' }}
         run: sh scripts/verify-legacy-toolchain.sh
 
       - name: Build release assets
-        if: ${{ steps.commit.outputs.changed == 'true' || github.event_name == 'workflow_dispatch' }}
+        if: ${{ steps.commit.outputs.changed == 'true' || github.event_name == 'workflow_dispatch' || steps.ver.outputs.exists == 'false' }}
         env:
           ZENPM_TOOLCHAIN_CACHE: ${{ github.workspace }}/.toolchains/cache
+          VERSION: ${{ steps.ver.outputs.version }}
         run: |
           set -eu
           sh build.sh
           ls -lh dist
+          # 产物必须带上本次要发布的版本号，防止拿旧 dist 发新版本
+          test -n "$(find dist -maxdepth 1 -type f -name "*${VERSION}*.zip" -print -quit)" || {
+            echo "::error::dist 里没有 ${VERSION} 的载荷，构建产物版本与上游 tag 不一致"; exit 1; }
 
       - name: Publish release
-        if: ${{ steps.commit.outputs.changed == 'true' || github.event_name == 'workflow_dispatch' }}
+        if: ${{ steps.commit.outputs.changed == 'true' || github.event_name == 'workflow_dispatch' || steps.ver.outputs.exists == 'false' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          TAG: ${{ steps.ver.outputs.release_tag }}
         run: |
           set -eu
-          VERSION=$(sed -n '1{s/^[[:space:]]*//;s/[[:space:]]*$//;p;}' VERSION)
-          TAG="v${VERSION}-mirror"
+          echo "发布目标: $TAG（版本 $VERSION）"
+
+          FILES=$(find dist -maxdepth 1 -type f -name '*.zip' | sort)
+          test -n "$FILES" || { echo "::error::dist 下没有 zip 产物"; ls -lh dist; exit 1; }
+
           cat > notes.md <<EOF
           ZenPM ${VERSION}（默认源指向 ${MIRROR_REPO}，下载链接走 ${PROXY_PREFIX} 反代）
 
@@ -200,10 +261,34 @@ jobs:
 
           注意：应用内自动更新会下载官方版本并覆盖，更新后需重新安装本构建。
           EOF
+
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+            echo "release $TAG 已存在，覆盖上传资产"
+            gh release upload "$TAG" $FILES --clobber
           else
-            gh release create "$TAG" dist/* \
+            echo "创建 release $TAG"
+            gh release create "$TAG" $FILES \
+              --target "$(git rev-parse HEAD)" \
               --title "ZenPM ${VERSION} (mirror)" \
               --notes-file notes.md
           fi
+
+          # 只是打印核对结果，不参与成败判断
+          gh release view "$TAG" --json tagName,assets \
+            --jq '.tagName + " -> " + ([.assets[].name] | join(", "))' \
+            || echo "::warning::读取 $TAG 的资产列表失败，请到 Releases 页面人工确认"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### ZenPM mirror"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "| --- | --- |"
+            echo "| 上游 tag | \`${{ steps.sync.outputs.tag }}\` |"
+            echo "| 发布版本 | \`${{ steps.ver.outputs.version }}\` |"
+            echo "| Release tag | \`${{ steps.ver.outputs.release_tag }}\` |"
+            echo "| 运行前该 release 已存在 | \`${{ steps.ver.outputs.exists }}\` |"
+            echo "| 源码有变化 | \`${{ steps.commit.outputs.changed }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
